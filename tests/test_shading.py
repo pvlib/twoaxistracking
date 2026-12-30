@@ -1,6 +1,9 @@
-from twoaxistracking import shading
+from twoaxistracking import layout, shading
+import matplotlib.pyplot as plt
 import numpy as np
-from shapely import geometry
+import pandas as pd
+import pytest
+from shapely import affinity, geometry
 import shapely
 
 
@@ -235,3 +238,288 @@ def test_return_geometries_normal_case(
     assert geometries['shading_geometries'][0].equals_exact(
         expected_shading_geometries, tolerance=0.00001)
     assert len(geometries['shading_geometries']) == 1
+    plt.close('all')
+
+
+def test_scalar_multiple_overlapping_shaders(rectangular_geometry, active_geometry_split):
+    # Verify vectorized translation and union when multiple neighbors shade
+    # the reference collector simultaneously, without mutating input geometries.
+    collector_geometry, min_tracker_spacing = rectangular_geometry
+    original_wkt = collector_geometry.wkt
+    _, _, _, tracker_distance, relative_azimuth, relative_slope = (
+        layout.generate_field_layout(
+            gcr=0.25,
+            total_collector_area=collector_geometry.area,
+            min_tracker_spacing=min_tracker_spacing,
+            neighbor_order=2,
+            aspect_ratio=1,
+            offset=0,
+            rotation=0,
+        )
+    )
+    sf, geometries = shading.shaded_fraction(
+        solar_elevation=2.0,
+        solar_azimuth=135.0,
+        total_collector_geometry=collector_geometry,
+        active_collector_geometry=active_geometry_split,
+        min_tracker_spacing=min_tracker_spacing,
+        tracker_distance=tracker_distance,
+        relative_azimuth=relative_azimuth,
+        relative_slope=relative_slope,
+        return_geometries=True,
+    )
+    assert collector_geometry.wkt == original_wkt
+    assert isinstance(geometries['shading_geometries'], list)
+    assert len(geometries['shading_geometries']) > 1
+
+    # Compare against iterative affinity.translate + difference reference
+    az_diff = 135.0 - relative_azimuth
+    mask = np.cos(np.deg2rad(az_diff)) > 0
+    xoff = tracker_distance[mask] * np.sin(np.deg2rad(az_diff[mask]))
+    yoff = (
+        -tracker_distance[mask]
+        * np.cos(np.deg2rad(az_diff[mask]))
+        * np.sin(np.deg2rad(2.0 - relative_slope[mask]))
+        / np.cos(np.deg2rad(relative_slope[mask]))
+    )
+    ref_unshaded = active_geometry_split
+    ref_geoms = []
+    for x, y in zip(xoff, yoff):
+        if np.hypot(x, y) < min_tracker_spacing:
+            sg = affinity.translate(collector_geometry, x, y)
+            ref_unshaded = ref_unshaded.difference(sg)
+            ref_geoms.append(sg)
+    ref_sf = 1 - ref_unshaded.area / active_geometry_split.area
+
+    np.testing.assert_allclose(sf, ref_sf, atol=1e-12)
+    assert geometries['unshaded_geometry'].equals(ref_unshaded)
+    assert len(geometries['shading_geometries']) == len(ref_geoms)
+    for got, exp in zip(geometries['shading_geometries'], ref_geoms):
+        assert got.equals_exact(exp, tolerance=1e-12)
+
+
+def test_vectorized_parity_with_scalar(rectangular_geometry, active_geometry_split):
+    # Verify vectorized array shading matches scalar evaluation across mixed
+    # regimes (night, below horizon, single shader, multi-shader, unshaded,
+    # above max_shading_elevation) on a sloped dense field.
+    collector_geometry, min_tracker_spacing = rectangular_geometry
+    _, _, _, tracker_distance, relative_azimuth, relative_slope = (
+        layout.generate_field_layout(
+            gcr=0.25,
+            total_collector_area=collector_geometry.area,
+            min_tracker_spacing=min_tracker_spacing,
+            neighbor_order=2,
+            aspect_ratio=1,
+            offset=0,
+            rotation=15,
+            slope_azimuth=180,
+            slope_tilt=5,
+        )
+    )
+    max_el = layout.max_shading_elevation(
+        collector_geometry, tracker_distance, relative_slope
+    )
+    solar_elevation = np.array([-5.0, 0.0, 1.5, 3.0, 6.0, 12.0, 20.0, 50.0, 80.0])
+    solar_azimuth = np.array([100.0, 180.0, 120.0, 135.0, 145.0, 160.0, 180.0, 180.0, 200.0])
+
+    expected = np.array([
+        shading.shaded_fraction(
+            solar_elevation=float(el),
+            solar_azimuth=float(az),
+            total_collector_geometry=collector_geometry,
+            active_collector_geometry=active_geometry_split,
+            min_tracker_spacing=min_tracker_spacing,
+            tracker_distance=tracker_distance,
+            relative_azimuth=relative_azimuth,
+            relative_slope=relative_slope,
+            slope_azimuth=180,
+            slope_tilt=5,
+            max_shading_elevation=max_el,
+        )
+        for el, az in zip(solar_elevation, solar_azimuth)
+    ])
+
+    got_array = shading.shaded_fraction(
+        solar_elevation=solar_elevation,
+        solar_azimuth=solar_azimuth,
+        total_collector_geometry=collector_geometry,
+        active_collector_geometry=active_geometry_split,
+        min_tracker_spacing=min_tracker_spacing,
+        tracker_distance=tracker_distance.tolist(),
+        relative_azimuth=relative_azimuth.tolist(),
+        relative_slope=relative_slope.tolist(),
+        slope_azimuth=180,
+        slope_tilt=5,
+        max_shading_elevation=max_el,
+    )
+    assert isinstance(got_array, np.ndarray)
+    np.testing.assert_allclose(got_array, expected, atol=1e-12, equal_nan=True)
+
+    idx = pd.date_range('2024-06-21 06:00', periods=len(solar_elevation), freq='h')
+    got_series = shading.shaded_fraction(
+        solar_elevation=pd.Series(solar_elevation, index=idx),
+        solar_azimuth=pd.Series(solar_azimuth, index=idx),
+        total_collector_geometry=collector_geometry,
+        active_collector_geometry=active_geometry_split,
+        min_tracker_spacing=min_tracker_spacing,
+        tracker_distance=tracker_distance,
+        relative_azimuth=relative_azimuth,
+        relative_slope=relative_slope,
+        slope_azimuth=180,
+        slope_tilt=5,
+        max_shading_elevation=max_el,
+    )
+    assert isinstance(got_series, pd.Series)
+    pd.testing.assert_index_equal(got_series.index, idx)
+    np.testing.assert_allclose(got_series.to_numpy(), expected, atol=1e-12, equal_nan=True)
+
+    got_list = shading.shaded_fraction(
+        solar_elevation=solar_elevation.tolist(),
+        solar_azimuth=solar_azimuth.tolist(),
+        total_collector_geometry=collector_geometry,
+        active_collector_geometry=active_geometry_split,
+        min_tracker_spacing=min_tracker_spacing,
+        tracker_distance=tracker_distance,
+        relative_azimuth=relative_azimuth,
+        relative_slope=relative_slope,
+        slope_azimuth=180,
+        slope_tilt=5,
+        max_shading_elevation=max_el,
+    )
+    assert isinstance(got_list, list)
+    np.testing.assert_allclose(got_list, expected, atol=1e-12, equal_nan=True)
+
+
+def test_vectorized_geometry_with_hole_and_circle(circular_geometry):
+    # Verify vectorized coordinate translation preserves interior holes
+    # and matches scalar shading on curved circular collectors.
+    hole_collector = geometry.box(-2, -1, 2, 1).difference(
+        geometry.box(-0.5, -0.5, 0.5, 0.5)
+    )
+    min_spacing_hole = layout._calculate_min_tracker_spacing(hole_collector)
+    _, _, _, td, ra, rs = layout.generate_field_layout(
+        gcr=0.25,
+        total_collector_area=hole_collector.area,
+        min_tracker_spacing=min_spacing_hole,
+        neighbor_order=2,
+        aspect_ratio=1,
+        offset=0,
+        rotation=0,
+    )
+    els = np.array([2.0, 5.0, 10.0])
+    azs = np.array([120.0, 150.0, 180.0])
+    vec_hole = shading.shaded_fraction(
+        els, azs, hole_collector, hole_collector, min_spacing_hole, td, ra, rs
+    )
+    ref_hole = np.array([
+        shading.shaded_fraction(
+            float(e), float(a), hole_collector, hole_collector,
+            min_spacing_hole, td, ra, rs
+        )
+        for e, a in zip(els, azs)
+    ])
+    np.testing.assert_allclose(vec_hole, ref_hole, atol=1e-12)
+
+    circle_collector, min_spacing_circ = circular_geometry
+    _, _, _, td_c, ra_c, rs_c = layout.generate_field_layout(
+        gcr=0.35,
+        total_collector_area=circle_collector.area,
+        min_tracker_spacing=min_spacing_circ,
+        neighbor_order=2,
+        aspect_ratio=1,
+        offset=0,
+        rotation=0,
+    )
+    vec_circ = shading.shaded_fraction(
+        els, azs, circle_collector, circle_collector,
+        min_spacing_circ, td_c, ra_c, rs_c
+    )
+    ref_circ = np.array([
+        shading.shaded_fraction(
+            float(e), float(a), circle_collector, circle_collector,
+            min_spacing_circ, td_c, ra_c, rs_c
+        )
+        for e, a in zip(els, azs)
+    ])
+    np.testing.assert_allclose(vec_circ, ref_circ, atol=1e-12)
+
+
+def test_vectorized_edge_cases(rectangular_geometry, square_field_layout):
+    collector_geometry, min_tracker_spacing = rectangular_geometry
+    _, _, _, tracker_distance, relative_azimuth, relative_slope = square_field_layout
+
+    # Empty input
+    empty = shading.shaded_fraction(
+        np.array([]), np.array([]), collector_geometry, collector_geometry,
+        min_tracker_spacing, tracker_distance, relative_azimuth, relative_slope
+    )
+    assert isinstance(empty, np.ndarray)
+    assert len(empty) == 0
+
+    # All solar positions below zero or above max_shading_elevation
+    none_remaining = shading.shaded_fraction(
+        np.array([-5.0, 60.0]), np.array([180.0, 180.0]),
+        collector_geometry, collector_geometry,
+        min_tracker_spacing, tracker_distance, relative_azimuth, relative_slope,
+        max_shading_elevation=30.0,
+    )
+    np.testing.assert_allclose(none_remaining, [np.nan, 0.0], equal_nan=True)
+
+    # All remaining solar positions below tilted ground horizon
+    all_horizon = shading.shaded_fraction(
+        np.array([2.0, 5.0]), np.array([180.0, 180.0]),
+        collector_geometry, collector_geometry,
+        min_tracker_spacing, tracker_distance, relative_azimuth, relative_slope,
+        slope_azimuth=0, slope_tilt=10,
+    )
+    np.testing.assert_allclose(all_horizon, [1.0, 1.0])
+
+    # No neighbors in +/-90 deg field of view
+    no_neighbors_in_view = shading.shaded_fraction(
+        np.array([5.0]), np.array([180.0]),
+        collector_geometry, collector_geometry,
+        min_tracker_spacing, np.array([8.0]), np.array([0.0]), np.array([0.0]),
+    )
+    np.testing.assert_allclose(no_neighbors_in_view, [0.0])
+
+    # Neighbors in field of view, but none within shading distance/bounding box
+    no_hits = shading.shaded_fraction(
+        np.array([45.0, 50.0]), np.array([180.0, 180.0]),
+        collector_geometry, collector_geometry,
+        min_tracker_spacing, tracker_distance, relative_azimuth, relative_slope,
+    )
+    np.testing.assert_allclose(no_hits, [0.0, 0.0])
+
+    # Every hit timestep has at most a single shading collector
+    single_hit = shading.shaded_fraction(
+        np.array([5.2]), np.array([145.0]),
+        collector_geometry, collector_geometry,
+        min_tracker_spacing, tracker_distance, relative_azimuth, relative_slope,
+    )
+    single_hit_scalar = shading.shaded_fraction(
+        5.2, 145.0,
+        collector_geometry, collector_geometry,
+        min_tracker_spacing, tracker_distance, relative_azimuth, relative_slope,
+    )
+    np.testing.assert_allclose(single_hit, [single_hit_scalar], atol=1e-12)
+
+    # Array input with plot=True delegates per timestep
+    plotted = shading.shaded_fraction(
+        [3.0, 45.0], [120.0, 180.0],
+        collector_geometry, collector_geometry,
+        min_tracker_spacing, tracker_distance, relative_azimuth, relative_slope,
+        plot=True,
+    )
+    assert isinstance(plotted, list)
+    assert len(plotted) == 2
+    assert plotted[1] == 0.0
+    plt.close('all')
+
+    # Array input with return_geometries=True raises ValueError
+    with pytest.raises(ValueError, match="only supported for scalar"):
+        shading.shaded_fraction(
+            [3.0, 5.0], [120.0, 145.0],
+            collector_geometry, collector_geometry,
+            min_tracker_spacing, tracker_distance, relative_azimuth, relative_slope,
+            return_geometries=True,
+        )
