@@ -8,7 +8,6 @@ passed from one function to the next.
 
 from twoaxistracking import layout, shading, plotting
 import numpy as np
-import pandas as pd
 
 
 STANDARD_FIELD_LAYOUT_PARAMETERS = {
@@ -155,38 +154,16 @@ class TrackerField:
             The shaded fractions for the specified collector geometry,
             field layout, and solar angles.
         """
-        is_scalar = False
-        # Wrap scalars in a list
-        if np.isscalar(solar_elevation):
-            solar_elevation = [solar_elevation]
-            solar_azimuth = [solar_azimuth]
-            is_scalar = True
-
-        # Calculate the shaded fraction for each solar position
-        shaded_fractions = []
-        for (elevation, azimuth) in zip(solar_elevation, solar_azimuth):
-            shaded_fraction = shading.shaded_fraction(
-                solar_elevation=elevation,
-                solar_azimuth=azimuth,
-                total_collector_geometry=self.total_collector_geometry,
-                active_collector_geometry=self.active_collector_geometry,
-                min_tracker_spacing=self.min_tracker_spacing,
-                tracker_distance=self.tracker_distance,
-                relative_azimuth=self.relative_azimuth,
-                relative_slope=self.relative_slope,
-                slope_azimuth=self.slope_azimuth,
-                slope_tilt=self.slope_tilt,
-                max_shading_elevation=self.max_shading_elevation,
-                plot=plot)
-            shaded_fractions.append(shaded_fraction)
-
-        # Return the shaded_fractions as the same type as the input
-        if isinstance(solar_elevation, pd.Series):
-            shaded_fractions = pd.Series(shaded_fractions,
-                                         index=solar_elevation.index)
-        elif isinstance(solar_elevation, np.ndarray):
-            shaded_fractions = np.array(shaded_fractions)
-        elif is_scalar:
-            shaded_fractions = shaded_fractions[0]
-
-        return shaded_fractions
+        return shading.shaded_fraction(
+            solar_elevation=solar_elevation,
+            solar_azimuth=solar_azimuth,
+            total_collector_geometry=self.total_collector_geometry,
+            active_collector_geometry=self.active_collector_geometry,
+            min_tracker_spacing=self.min_tracker_spacing,
+            tracker_distance=self.tracker_distance,
+            relative_azimuth=self.relative_azimuth,
+            relative_slope=self.relative_slope,
+            slope_azimuth=self.slope_azimuth,
+            slope_tilt=self.slope_tilt,
+            max_shading_elevation=self.max_shading_elevation,
+            plot=plot)
